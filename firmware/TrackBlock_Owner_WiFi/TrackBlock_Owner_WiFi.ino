@@ -141,6 +141,8 @@ struct GnssFix {
   char timestamp[25] = {};
 };
 
+bool readGnss(GnssFix &fix);
+
 bool readGnss(GnssFix &fix) {
   const ModemReply reply = sendModemCommand("AT+CGPSINFO", "+CGPSINFO:", 1100);
   if (!reply.ok) return false;
