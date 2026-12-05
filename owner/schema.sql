@@ -24,3 +24,7 @@ CREATE TABLE IF NOT EXISTS trackblock_owner_fixes (
   accuracy_m double precision CHECK (accuracy_m >= 0),
   PRIMARY KEY (serial, fixed_at)
 );
+ALTER TABLE trackblock_owner_devices
+  ADD COLUMN IF NOT EXISTS manual_mode text CHECK (manual_mode IN ('armed', 'heartbeat')),
+  ADD COLUMN IF NOT EXISTS chase_origin text CHECK (chase_origin IN ('manual', 'movement')),
+  ADD COLUMN IF NOT EXISTS chase_started_at timestamptz;

@@ -22,8 +22,9 @@ export function parseSchedule(value) {
   return { enabled: value.enabled, days: [...new Set(value.days)], start: value.start, end: value.end, timezone: value.timezone };
 }
 
-export function targetMode(schedule, chase, now = new Date()) {
+export function targetMode(schedule, chase, now = new Date(), manualMode = null) {
   if (chase) return "chase";
+  if (manualMode) return manualMode;
   if (!schedule.enabled) return "armed";
   const localTime = new Intl.DateTimeFormat("en-US", {
     timeZone: schedule.timezone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",

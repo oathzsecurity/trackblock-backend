@@ -3,7 +3,7 @@ import { getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { digest, parseSchedule, targetMode, validSerial } from "./settings.js";
 
-const deviceFields = "serial, name, schedule, chase, revision, applied_revision, reported_mode, last_seen";
+const deviceFields = "serial, name, schedule, chase, revision, applied_revision, reported_mode, last_seen, manual_mode, chase_origin, chase_started_at";
 const modes = new Set(["armed", "heartbeat", "chase"]);
 
 async function verifyOwner(token) {
@@ -15,6 +15,17 @@ function bearer(req) {
   return req.get("authorization")?.match(/^Bearer ([!-~]{1,8192})$/)?.[1];
 }
 
+function deviceSettings(device) {
+  return {
+    revision: device.revision,
+    schedule: device.schedule,
+    chase: device.chase,
+    desired_mode: targetMode(device.schedule, device.chase, new Date(), device.manual_mode),
+  };
+}
+
+const settingsFields = "revision, schedule, chase, manual_mode";
+
 function route(action) {
   return (req, res, next) => Promise.resolve(action(req, res, next)).catch(next);
 }
@@ -23,11 +34,23 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
   const router = express.Router();
   router.use((_, res, next) => { res.set("Cache-Control", "no-store"); next(); });
 
+  router.get("/telemetry/:serial/settings", route(async (req, res) => {
+    const token = bearer(req);
+    const { serial } = req.params;
+    if (!token || !/^[a-f0-9]{64}$/.test(token)) return res.status(401).json({ error: "Device credentials required." });
+    if (!validSerial(serial)) return res.status(400).json({ error: "Invalid device serial." });
+    const result = await db.query(
+      `SELECT ${settingsFields} FROM trackblock_owner_devices WHERE serial = $1 AND telemetry_hash = $2`, [serial, digest(token)]);
+    if (!result.rows[0]) return res.status(401).json({ error: "Invalid device credentials." });
+    res.json(deviceSettings(result.rows[0]));
+  }));
+
   router.post("/telemetry", route(async (req, res) => {
     const token = bearer(req);
-    const { serial, fix = null, applied_revision = null, mode = null } = req.body || {};
+    const { serial, fix = null, applied_revision = null, mode = null, movement_confirmed = false } = req.body || {};
     if (!token || !/^[a-f0-9]{64}$/.test(token)) return res.status(401).json({ error: "Device credentials required." });
-    if (!validSerial(serial) || (mode !== null && !modes.has(mode)) ||
+    if (!validSerial(serial) || typeof movement_confirmed !== "boolean" ||
+        (movement_confirmed && (mode !== "armed" || !fix)) || (mode !== null && !modes.has(mode)) ||
         (applied_revision !== null && (!Number.isInteger(applied_revision) || applied_revision < 0 || applied_revision > 2147483647)) ||
         ((mode === null) !== (applied_revision === null))) {
       return res.status(400).json({ error: "Invalid device report." });
@@ -40,25 +63,47 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
           (fix.accuracy_m != null && (!Number.isFinite(fix.accuracy_m) || fix.accuracy_m < 0)))) {
       return res.status(400).json({ error: "Invalid GPS fix." });
     }
+    // The firmware only detects movement once it has acknowledged an armed revision.
+    // A newer owner command always takes priority over an in-flight movement report.
+    let startChase = false;
+    const tokenHash = digest(token);
+    if (movement_confirmed && Math.abs(Date.now() - Date.parse(fix.fixed_at)) <= 15000) {
+      const candidate = await db.query(
+        `SELECT ${settingsFields} FROM trackblock_owner_devices WHERE serial = $1 AND telemetry_hash = $2`, [serial, tokenHash]);
+      const current = candidate.rows[0];
+      startChase = current?.revision === applied_revision && deviceSettings(current).desired_mode === "armed";
+    }
     const result = await db.query(`
-      WITH authorized AS (
+      WITH candidate AS (
+        SELECT serial, COALESCE(
+          $9::boolean AND NOT chase AND revision = $3
+          AND applied_revision = $3 AND reported_mode = 'armed', false
+        ) AS start_chase
+        FROM trackblock_owner_devices WHERE serial = $1 AND telemetry_hash = $2
+        FOR UPDATE
+      ), authorized AS (
         UPDATE trackblock_owner_devices
         SET last_seen = NOW(),
             applied_revision = CASE WHEN revision = $3 AND $4::text IS NOT NULL THEN $3 ELSE applied_revision END,
-            reported_mode = CASE WHEN revision = $3 AND $4::text IS NOT NULL THEN $4 ELSE reported_mode END
-        WHERE serial = $1 AND telemetry_hash = $2
-        RETURNING serial, revision, schedule, chase
+            reported_mode = CASE WHEN revision = $3 AND $4::text IS NOT NULL THEN $4 ELSE reported_mode END,
+            chase = chase OR candidate.start_chase,
+            chase_origin = CASE WHEN candidate.start_chase THEN 'movement' ELSE chase_origin END,
+            chase_started_at = CASE WHEN candidate.start_chase THEN NOW() ELSE chase_started_at END,
+            revision = revision + candidate.start_chase::int
+        FROM candidate
+        WHERE trackblock_owner_devices.serial = candidate.serial
+        RETURNING trackblock_owner_devices.serial, ${settingsFields}
       ), write_fix AS (
         INSERT INTO trackblock_owner_fixes (serial, fixed_at, latitude, longitude, accuracy_m)
         SELECT serial, $5::timestamptz, $6::double precision, $7::double precision, $8::double precision FROM authorized
         WHERE $5::timestamptz IS NOT NULL
         ON CONFLICT (serial, fixed_at) DO NOTHING
       )
-      SELECT revision, schedule, chase FROM authorized`,
-    [serial, digest(token), applied_revision, mode, fix?.fixed_at ?? null, fix?.latitude ?? null, fix?.longitude ?? null, fix?.accuracy_m ?? null]);
+      SELECT ${settingsFields} FROM authorized`,
+    [serial, tokenHash, applied_revision, mode, fix?.fixed_at ?? null, fix?.latitude ?? null, fix?.longitude ?? null, fix?.accuracy_m ?? null, startChase]);
     const device = result.rows[0];
     if (!device) return res.status(401).json({ error: "Invalid device credentials." });
-    res.json({ ...device, desired_mode: targetMode(device.schedule, device.chase) });
+    res.json(deviceSettings(device));
   }));
 
   router.use("/owner", route(async (req, res, next) => {
@@ -104,12 +149,28 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
     res.json(result.rows[0]);
   }));
 
+  router.put("/owner/devices/:serial/protection", route(async (req, res) => {
+    const { mode } = req.body || {};
+    const manualMode = { armed: "armed", disarmed: "heartbeat", schedule: null }[mode];
+    if (!["armed", "disarmed", "schedule"].includes(mode)) return res.status(400).json({ error: "Choose a protection mode." });
+    const result = await db.query(`
+      UPDATE trackblock_owner_devices
+      SET manual_mode = $3, chase = false, chase_origin = NULL, chase_started_at = NULL,
+          revision = revision + (manual_mode IS DISTINCT FROM $3 OR chase)::int
+      WHERE serial = $1 AND owner_uid = $2 RETURNING revision`, [req.params.serial, req.ownerUid, manualMode]);
+    if (!result.rows[0]) return res.status(404).json({ error: "TrackBlock unavailable." });
+    res.json(result.rows[0]);
+  }));
+
   router.put("/owner/devices/:serial/chase", route(async (req, res) => {
     const { enabled } = req.body || {};
     if (typeof enabled !== "boolean") return res.status(400).json({ error: "Choose whether chase mode should be enabled." });
     const result = await db.query(`
       UPDATE trackblock_owner_devices
-      SET chase = $3::boolean, revision = revision + (chase IS DISTINCT FROM $3::boolean)::int
+      SET chase = $3::boolean,
+          chase_origin = CASE WHEN NOT $3 THEN NULL WHEN NOT chase THEN 'manual' ELSE chase_origin END,
+          chase_started_at = CASE WHEN NOT $3 THEN NULL WHEN NOT chase THEN NOW() ELSE chase_started_at END,
+          revision = revision + (chase IS DISTINCT FROM $3::boolean)::int
       WHERE serial = $1 AND owner_uid = $2 RETURNING revision`, [req.params.serial, req.ownerUid, enabled]);
     if (!result.rows[0]) return res.status(404).json({ error: "TrackBlock unavailable." });
     res.json(result.rows[0]);

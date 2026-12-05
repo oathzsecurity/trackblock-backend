@@ -4,6 +4,7 @@
 #include <esp_http_client.h>
 #include <esp_crt_bundle.h>
 #include <time.h>
+#include <cJSON.h>
 #include <math.h>
 
 #if !defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -27,6 +28,10 @@ static constexpr uint32_t MODEM_WAKE_PULSE_MS = 500;
 static constexpr uint32_t MODEM_UART_STARTUP_MS = 25000;
 static constexpr uint32_t WIFI_WAIT_MS = 20000;
 static constexpr uint32_t REPORT_MS = 30000;
+static constexpr uint32_t CHASE_REPORT_MS = 3000;
+static constexpr uint32_t SETTINGS_POLL_MS = 2500;
+static constexpr uint32_t GPS_SAMPLE_MS = 1500;
+static constexpr double MOVEMENT_THRESHOLD_M = 12.0;
 static const char DEVICE_TOKEN[] = "";
 static constexpr time_t MIN_VALID_TIME = 1735689600; // 1 January 2025 UTC.
 
@@ -141,6 +146,8 @@ struct GnssFix {
   char timestamp[25] = {};
 };
 
+bool readGnss(GnssFix &fix);
+
 bool readGnss(GnssFix &fix) {
   const ModemReply reply = sendModemCommand("AT+CGPSINFO", "+CGPSINFO:", 1100);
   if (!reply.ok) return false;
@@ -167,59 +174,168 @@ bool enableGnss() {
   return sendModemCommand("AT+CGPS=1,1", nullptr, 3000).ok;
 }
 
+enum class Protection { Unknown, Disarmed, Armed, Chase };
+
+struct Response {
+  char body[768] = {};
+  size_t size = 0;
+};
+
+Protection protection = Protection::Unknown;
+int revision = -1;
 bool modemReady = false;
-uint32_t lastReport = 0;
+bool wifiConfigured = false;
+bool pendingConfirmation = false;
+bool haveAnchor = false;
+bool haveFix = false;
+unsigned outsideFixes = 0;
+GnssFix newestFix, anchorFix;
+uint32_t lastPoll = 0, lastSample = 0, lastReport = 0, lastAttempt = 0, lastModemRetry = 0;
 
-void reportLocation() {
-  if (strlen(DEVICE_TOKEN) != 64) {
-    Serial.println("DEVICE: add the provisioned telemetry token to DEVICE_TOKEN.");
-    return;
+const char *protectionName(Protection mode) {
+  switch (mode) {
+    case Protection::Disarmed: return "heartbeat";
+    case Protection::Armed: return "armed";
+    case Protection::Chase: return "chase";
+    default: return "";
   }
-  if (WiFi.status() != WL_CONNECTED) {
-    if (strcmp(checkWifi(), "PASS") != 0) return;
-    configTime(0, 0, "time.google.com", "pool.ntp.org");
-  }
-  if (time(nullptr) < MIN_VALID_TIME) {
-    Serial.println("WIFI: waiting for network time before HTTPS.");
-    return;
-  }
-  if (!modemReady) modemReady = checkModem() && enableGnss();
+}
 
-  GnssFix fix;
-  const bool hasFix = modemReady && readGnss(fix);
-  char payload[224];
-  if (hasFix) {
-    snprintf(payload, sizeof(payload),
-             "{\"serial\":\"%s\",\"fix\":{\"latitude\":%.7f,\"longitude\":%.7f,\"fixed_at\":\"%s\"}}",
-             boardId, fix.latitude, fix.longitude, fix.timestamp);
-  } else {
-    snprintf(payload, sizeof(payload), "{\"serial\":\"%s\",\"fix\":null}", boardId);
-  }
+double distanceMetres(const GnssFix &start, const GnssFix &end) {
+  constexpr double radians = 0.017453292519943295;
+  const double dLat = (end.latitude - start.latitude) * radians;
+  const double dLon = (end.longitude - start.longitude) * radians;
+  const double latSin = sin(dLat / 2);
+  const double lonSin = sin(dLon / 2);
+  const double a = latSin * latSin + cos(start.latitude * radians) * cos(end.latitude * radians) * lonSin * lonSin;
+  return 12742000.0 * asin(sqrt(fmin(1.0, a)));
+}
 
-  // This bench sketch publishes location. It only reports check-in and GPS status.
+bool isFresh(const GnssFix &fix) {
+  struct tm utc = {};
+  if (!strptime(fix.timestamp, "%Y-%m-%dT%H:%M:%SZ", &utc)) return false;
+  const time_t capturedAt = mktime(&utc); // configTime uses UTC.
+  return capturedAt > 0 && fabs(difftime(time(nullptr), capturedAt)) <= 10;
+}
+
+void applyMode(Protection mode, int nextRevision) {
+  if (mode == protection && nextRevision == revision) return;
+  protection = mode;
+  revision = nextRevision;
+  haveAnchor = false;
+  outsideFixes = 0;
+  pendingConfirmation = true;
+  Serial.printf("PROTECTION requested: %s (revision %d)\n", protectionName(mode), revision);
+  if (mode == Protection::Armed) Serial.println("PROTECTION: waiting for a fresh GPS position to arm");
+}
+
+bool acceptSettings(const Response &response) {
+  cJSON *root = cJSON_Parse(response.body);
+  if (!root) return false;
+  const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "desired_mode");
+  const cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "revision");
+  Protection next = Protection::Unknown;
+  if (cJSON_IsString(mode)) {
+    if (!strcmp(mode->valuestring, "heartbeat")) next = Protection::Disarmed;
+    else if (!strcmp(mode->valuestring, "armed")) next = Protection::Armed;
+    else if (!strcmp(mode->valuestring, "chase")) next = Protection::Chase;
+  }
+  const bool valid = next != Protection::Unknown && cJSON_IsNumber(rev) &&
+                     rev->valuedouble >= 0 && rev->valuedouble == rev->valueint;
+  if (valid) applyMode(next, rev->valueint);
+  cJSON_Delete(root);
+  return valid;
+}
+
+esp_err_t readResponse(esp_http_client_event_t *event) {
+  if (event->event_id != HTTP_EVENT_ON_DATA || !event->data || event->data_len <= 0) return ESP_OK;
+  auto &reply = *static_cast<Response *>(event->user_data);
+  const size_t count = static_cast<size_t>(event->data_len);
+  if (count > sizeof(reply.body) - 1 - reply.size) return ESP_ERR_NO_MEM;
+  memcpy(reply.body + reply.size, event->data, count);
+  reply.size += count;
+  reply.body[reply.size] = '\0';
+  return ESP_OK;
+}
+
+bool request(const char *url, const char *payload, Response &response) {
   esp_http_client_config_t config = {};
-  config.url = BACKEND_URL;
-  config.method = HTTP_METHOD_POST;
-  config.timeout_ms = 8000;
+  config.url = url;
+  config.method = payload ? HTTP_METHOD_POST : HTTP_METHOD_GET;
+  config.timeout_ms = 4500;
   config.disable_auto_redirect = true;
   config.crt_bundle_attach = esp_crt_bundle_attach;
+  config.event_handler = readResponse;
+  config.user_data = &response;
   esp_http_client_handle_t client = esp_http_client_init(&config);
-  if (!client) return;
+  if (!client) return false;
   char bearer[72];
   snprintf(bearer, sizeof(bearer), "Bearer %s", DEVICE_TOKEN);
   esp_http_client_set_header(client, "Authorization", bearer);
-  esp_http_client_set_header(client, "Content-Type", "application/json");
-  esp_http_client_set_post_field(client, payload, strlen(payload));
+  if (payload) {
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_post_field(client, payload, strlen(payload));
+  }
   const esp_err_t error = esp_http_client_perform(client);
   const int status = esp_http_client_get_status_code(client);
   esp_http_client_cleanup(client);
-  if (error != ESP_OK) {
-    Serial.printf("TELEMETRY: %s\n", esp_err_to_name(error));
-  } else if (status == 200) {
-    Serial.println(hasFix ? "TELEMETRY PASS: GPS fix stored" : "TELEMETRY PASS: check-in stored; waiting for GNSS fix");
-  } else {
-    Serial.printf("TELEMETRY HTTP %d\n", status);
+  if (error == ESP_OK && status == 200) return true;
+  if (error != ESP_OK) Serial.printf("RAILWAY: %s\n", esp_err_to_name(error));
+  else Serial.printf("RAILWAY HTTP %d\n", status);
+  return false;
+}
+
+void updateFix() {
+  GnssFix fix;
+  if (!modemReady || !readGnss(fix) || !isFresh(fix)) return;
+  const bool newTimestamp = !haveFix || strcmp(newestFix.timestamp, fix.timestamp) < 0;
+  if (!newTimestamp) return;
+  newestFix = fix;
+  haveFix = true;
+  if (protection != Protection::Armed) return;
+
+  if (!haveAnchor) {
+    anchorFix = fix;
+    haveAnchor = true;
+    pendingConfirmation = true;
+    Serial.println("PROTECTION ARMED: fresh GPS anchor acquired");
+    return;
   }
+  const double distance = distanceMetres(anchorFix, fix);
+  if (distance < MOVEMENT_THRESHOLD_M) outsideFixes = 0;
+  else if (outsideFixes < 2) {
+    ++outsideFixes;
+    if (outsideFixes == 2) Serial.printf("MOVEMENT CONFIRMED: %.1f m from the armed location\n", distance);
+  }
+}
+
+void reportLocation() {
+  const bool hasFreshFix = haveFix && isFresh(newestFix);
+  const bool ready = protection != Protection::Unknown && (protection != Protection::Armed || haveAnchor);
+  // Acknowledging Armed first enables the server to reject any stale movement request.
+  const bool movement = ready && !pendingConfirmation && protection == Protection::Armed &&
+                        outsideFixes >= 2 && hasFreshFix;
+  char fixJson[155] = "null";
+  if (hasFreshFix) {
+    snprintf(fixJson, sizeof(fixJson), "{\"latitude\":%.7f,\"longitude\":%.7f,\"fixed_at\":\"%s\"}",
+             newestFix.latitude, newestFix.longitude, newestFix.timestamp);
+  }
+  char modeJson[95] = {};
+  if (ready) {
+    snprintf(modeJson, sizeof(modeJson), ",\"applied_revision\":%d,\"mode\":\"%s\",\"movement_confirmed\":%s",
+             revision, protectionName(protection), movement ? "true" : "false");
+  }
+  char payload[300];
+  snprintf(payload, sizeof(payload), "{\"serial\":\"%s\",\"fix\":%s%s}", boardId, fixJson, modeJson);
+  Response response;
+  if (!request(BACKEND_URL, payload, response)) return;
+  if (ready) pendingConfirmation = false;
+  if (!acceptSettings(response)) {
+    Serial.println("RAILWAY: check-in accepted. Settings response unavailable.");
+    return;
+  }
+  lastReport = millis();
+  Serial.println(hasFreshFix ? "TELEMETRY PASS: GPS fix stored" : "TELEMETRY PASS: check-in stored; waiting for GPS");
 }
 
 void setup() {
@@ -230,18 +346,58 @@ void setup() {
   snprintf(boardId, sizeof(boardId), "TB-BENCH-%04lX%08lX",
            static_cast<unsigned long>((mac >> 32) & 0xFFFF),
            static_cast<unsigned long>(mac & 0xFFFFFFFF));
-  Serial.printf("\nTRACKBLOCK OWNER WIFI %s\n", boardId);
+  Serial.printf("\nTRACKBLOCK WIFI DEMO %s\n", boardId);
+  if (strlen(DEVICE_TOKEN) != 64) {
+    Serial.println("DEVICE: enter your provisioned device token.");
+    return;
+  }
+  if (WIFI_NAME[0] == '\0') {
+    Serial.println("WIFI: enter your 2.4 GHz network details.");
+    return;
+  }
+  wifiConfigured = true;
   modemReady = checkModem() && enableGnss();
-  reportLocation();
-  lastReport = millis();
+  lastModemRetry = millis();
+  checkWifi();
+  WiFi.setAutoReconnect(true);
+  configTime(0, 0, "time.google.com", "pool.ntp.org");
   Serial.println("Send r in Serial Monitor to report again.");
 }
 
 void loop() {
-  const int command = Serial.available() ? Serial.read() : -1;
-  if (command == 'r' || command == 'R' || millis() - lastReport >= REPORT_MS) {
-    reportLocation();
-    lastReport = millis();
+  if (!wifiConfigured || WiFi.status() != WL_CONNECTED || time(nullptr) < MIN_VALID_TIME) {
+    delay(250);
+    return;
   }
-  delay(25);
+
+  const int command = Serial.available() ? Serial.read() : -1;
+  const bool reportNow = command == 'r' || command == 'R';
+  const uint32_t now = millis();
+  if (!modemReady && now - lastModemRetry >= 30000) {
+    lastModemRetry = now;
+    modemReady = checkModem() && enableGnss();
+  }
+
+  if (lastPoll == 0 || now - lastPoll >= SETTINGS_POLL_MS) {
+    lastPoll = now;
+    char url[150];
+    snprintf(url, sizeof(url), "%s/%s/settings", BACKEND_URL, boardId);
+    Response response;
+    if (request(url, nullptr, response)) acceptSettings(response);
+  }
+
+  if (millis() - lastSample >= GPS_SAMPLE_MS) {
+    lastSample = millis();
+    updateFix();
+  }
+
+  const bool canConfirm = pendingConfirmation && (protection != Protection::Armed || haveAnchor);
+  const bool movement = outsideFixes >= 2 && haveFix && isFresh(newestFix);
+  const uint32_t reportInterval = protection == Protection::Chase ? CHASE_REPORT_MS : REPORT_MS;
+  if (millis() - lastAttempt >= 1200 &&
+      (reportNow || canConfirm || movement || lastReport == 0 || millis() - lastReport >= reportInterval)) {
+    lastAttempt = millis();
+    reportLocation();
+  }
+  delay(50);
 }
