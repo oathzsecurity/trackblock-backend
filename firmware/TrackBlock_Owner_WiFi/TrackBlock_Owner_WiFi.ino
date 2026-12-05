@@ -181,6 +181,14 @@ struct Response {
   size_t size = 0;
 };
 
+// Keep prototypes below the types they use when Arduino preprocesses this sketch.
+const char *protectionName(Protection mode);
+double distanceMetres(const GnssFix &start, const GnssFix &end);
+bool isFresh(const GnssFix &fix);
+void applyMode(Protection mode, int nextRevision);
+bool acceptSettings(const Response &response);
+bool request(const char *url, const char *payload, Response &response);
+
 Protection protection = Protection::Unknown;
 int revision = -1;
 bool modemReady = false;
