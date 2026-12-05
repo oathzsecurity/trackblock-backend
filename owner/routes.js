@@ -92,12 +92,22 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
             revision = revision + candidate.start_chase::int
         FROM candidate
         WHERE trackblock_owner_devices.serial = candidate.serial
-        RETURNING trackblock_owner_devices.serial, ${settingsFields}
+        RETURNING trackblock_owner_devices.serial, ${settingsFields}, owner_uid, chase_started_at, candidate.start_chase
       ), write_fix AS (
         INSERT INTO trackblock_owner_fixes (serial, fixed_at, latitude, longitude, accuracy_m)
         SELECT serial, $5::timestamptz, $6::double precision, $7::double precision, $8::double precision FROM authorized
         WHERE $5::timestamptz IS NOT NULL
         ON CONFLICT (serial, fixed_at) DO NOTHING
+      ), queue_alerts AS (
+        INSERT INTO trackblock_owner_alerts (serial, chase_revision, chase_started_at, channel, available_at)
+        SELECT serial, revision, chase_started_at, delivery.channel, chase_started_at + delivery.delay
+        FROM authorized CROSS JOIN (VALUES
+          ('sms', INTERVAL '0 seconds'),
+          ('call', INTERVAL '0 seconds'),
+          ('repeat_call', INTERVAL '25 seconds')
+        ) AS delivery(channel, delay)
+        WHERE start_chase AND owner_uid IS NOT NULL
+        ON CONFLICT (serial, chase_revision, channel) DO NOTHING
       )
       SELECT ${settingsFields} FROM authorized`,
     [serial, tokenHash, applied_revision, mode, fix?.fixed_at ?? null, fix?.latitude ?? null, fix?.longitude ?? null, fix?.accuracy_m ?? null, startChase]);
