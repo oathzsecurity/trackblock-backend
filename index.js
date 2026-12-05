@@ -19,6 +19,7 @@ import twilio from "twilio";
 import pg from "pg";
 import crypto from "crypto";
 import { ownerRoutes } from "./owner/routes.js";
+import { startOwnerAlerts } from "./owner/alerts.js";
 
 const app = express();
 
@@ -68,6 +69,14 @@ const TWIML_VOICE_URL =
   "https://trackblock-backend-production.up.railway.app/twilio/voice";
 
 const twilioClient = twilio(TWILIO_SID, TWILIO_TOKEN);
+if (TWILIO_SID && TWILIO_TOKEN && ALERT_PHONE && FROM_NUMBER) {
+  startOwnerAlerts(db, twilioClient, {
+    to: ALERT_PHONE,
+    from: FROM_NUMBER,
+    voiceUrl: TWIML_VOICE_URL,
+    dashboardUrl: process.env.TRACKBLOCK_DASHBOARD_URL || undefined,
+  });
+}
 
 if (!TWILIO_SID || !TWILIO_TOKEN) console.warn("⚠ Missing Twilio SID/TOKEN");
 if (!ALERT_PHONE || !FROM_NUMBER) console.warn("⚠ Missing phone numbers");
