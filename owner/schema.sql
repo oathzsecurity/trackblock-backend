@@ -1,0 +1,26 @@
+CREATE TABLE IF NOT EXISTS trackblock_owner_devices (
+  serial text PRIMARY KEY,
+  claim_hash char(64),
+  telemetry_hash char(64) NOT NULL,
+  owner_uid text,
+  name text NOT NULL,
+  schedule jsonb NOT NULL,
+  chase boolean NOT NULL DEFAULT false,
+  revision integer NOT NULL DEFAULT 0,
+  applied_revision integer,
+  reported_mode text CHECK (reported_mode IN ('armed', 'heartbeat', 'chase')),
+  last_seen timestamptz,
+  claimed_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS trackblock_owner_devices_owner
+  ON trackblock_owner_devices (owner_uid);
+
+CREATE TABLE IF NOT EXISTS trackblock_owner_fixes (
+  serial text NOT NULL REFERENCES trackblock_owner_devices(serial) ON DELETE CASCADE,
+  fixed_at timestamptz NOT NULL,
+  latitude double precision NOT NULL CHECK (latitude BETWEEN -90 AND 90),
+  longitude double precision NOT NULL CHECK (longitude BETWEEN -180 AND 180),
+  accuracy_m double precision CHECK (accuracy_m >= 0),
+  PRIMARY KEY (serial, fixed_at)
+);

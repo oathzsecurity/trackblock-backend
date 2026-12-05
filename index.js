@@ -18,6 +18,7 @@ import cors from "cors";
 import twilio from "twilio";
 import pg from "pg";
 import crypto from "crypto";
+import { ownerRoutes } from "./owner/routes.js";
 
 const app = express();
 
@@ -41,6 +42,8 @@ const pool = new Pool({
 const db = {
   query: (text, params) => pool.query(text, params),
 };
+
+app.use("/v1", ownerRoutes(db));
 
 (async () => {
   try {
