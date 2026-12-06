@@ -14,6 +14,7 @@
  */
 
 import express from "express";
+import { readFile } from "node:fs/promises";
 import cors from "cors";
 import twilio from "twilio";
 import pg from "pg";
@@ -45,15 +46,6 @@ const db = {
 };
 
 app.use("/v1", ownerRoutes(db));
-
-(async () => {
-  try {
-    await db.query("SELECT NOW()");
-    console.log("✅ Connected to Postgres");
-  } catch (err) {
-    console.error("❌ Postgres error:", err);
-  }
-})();
 
 // ------------------------------------
 // Twilio ENV
@@ -122,7 +114,7 @@ function hasValidGPS(latitude, longitude) {
 // Root
 // ------------------------------------
 app.get("/", (req, res) => {
-  res.json({ status: "Trackblock backend running" });
+  res.json({ status: "Trackblock backend running", owner_chase_history: true });
 });
 
 // ------------------------------------
@@ -414,4 +406,13 @@ app.get("/device/:id/events", async (req, res) => {
 // START SERVER
 // ------------------------------------
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`🚀 Backend running on port ${PORT}`));
+try {
+  const result = await db.query("SELECT to_regclass('trackblock_owner_chases') IS NOT NULL AS ready");
+  if (!result.rows[0].ready) {
+    await db.query(await readFile(new URL("./owner/schema.sql", import.meta.url), "utf8"));
+  }
+  app.listen(PORT, () => console.log(`🚀 Backend running on port ${PORT}`));
+} catch (error) {
+  console.error("TrackBlock database initialization failed", error.code || error.name);
+  process.exit(1);
+}
