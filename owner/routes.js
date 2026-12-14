@@ -22,6 +22,7 @@ function deviceSettings(device) {
     revision: device.revision,
     schedule: device.schedule,
     chase: device.chase,
+    manual_mode: device.manual_mode ?? null,
     desired_mode: targetMode(device.schedule, device.chase, new Date(), device.manual_mode),
   };
 }
