@@ -407,10 +407,8 @@ app.get("/device/:id/events", async (req, res) => {
 // ------------------------------------
 const PORT = process.env.PORT || 3000;
 try {
-  const result = await db.query("SELECT to_regclass('trackblock_owner_chases') IS NOT NULL AS ready");
-  if (!result.rows[0].ready) {
-    await db.query(await readFile(new URL("./owner/schema.sql", import.meta.url), "utf8"));
-  }
+  // Apply the idempotent schema on startup so existing deployments receive new tables.
+  await db.query(await readFile(new URL("./owner/schema.sql", import.meta.url), "utf8"));
   app.listen(PORT, () => console.log(`🚀 Backend running on port ${PORT}`));
 } catch (error) {
   console.error("TrackBlock database initialization failed", error.code || error.name);
