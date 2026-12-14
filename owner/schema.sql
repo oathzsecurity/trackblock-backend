@@ -102,3 +102,11 @@ BEGIN
   WHERE f.serial = c.serial AND f.fixed_at >= c.started_at;
 END;
 $chase_history$;
+
+CREATE TABLE IF NOT EXISTS trackblock_owner_schedule_events (
+  serial text NOT NULL REFERENCES trackblock_owner_devices(serial) ON DELETE CASCADE,
+  occurred_at timestamptz NOT NULL,
+  received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  mode text NOT NULL CHECK (mode IN ('armed', 'heartbeat')),
+  PRIMARY KEY (serial, occurred_at, mode)
+);
