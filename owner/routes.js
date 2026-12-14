@@ -50,7 +50,8 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
 
   router.post("/telemetry", route(async (req, res) => {
     const token = bearer(req);
-    const { serial, fix = null, applied_revision = null, mode = null, movement_confirmed = false } = req.body || {};
+    const { serial, fix = null, applied_revision = null, mode = null, movement_confirmed = false,
+      schedule_events = [] } = req.body || {};
     if (!token || !/^[a-f0-9]{64}$/.test(token)) return res.status(401).json({ error: "Device credentials required." });
     if (!validSerial(serial) || typeof movement_confirmed !== "boolean" ||
         (movement_confirmed && (mode !== "armed" || !fix)) || (mode !== null && !modes.has(mode)) ||
@@ -65,6 +66,13 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
           !Number.isFinite(Date.parse(fix.fixed_at)) || Date.parse(fix.fixed_at) > Date.now() + 300000 ||
           (fix.accuracy_m != null && (!Number.isFinite(fix.accuracy_m) || fix.accuracy_m < 0)))) {
       return res.status(400).json({ error: "Invalid GPS fix." });
+    }
+    const latestAllowed = Math.floor(Date.now() / 1000) + 300;
+    if (!Array.isArray(schedule_events) || schedule_events.length > 12 ||
+        !schedule_events.every(event => event && ["armed", "heartbeat"].includes(event.mode) &&
+          Number.isSafeInteger(event.occurred_at) && event.occurred_at >= 1735689600 &&
+          event.occurred_at <= latestAllowed)) {
+      return res.status(400).json({ error: "Invalid schedule history." });
     }
     // The firmware only detects movement once it has acknowledged an armed revision.
     // A newer owner command always takes priority over an in-flight movement report.
@@ -110,6 +118,11 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
         ON CONFLICT (serial, fixed_at) DO UPDATE
         SET chase_started_at = EXCLUDED.chase_started_at, chase_sequence = EXCLUDED.chase_sequence
         WHERE stored.chase_started_at IS NULL AND EXCLUDED.chase_started_at IS NOT NULL
+      ), write_schedule_events AS (
+        INSERT INTO trackblock_owner_schedule_events (serial, occurred_at, mode)
+        SELECT authorized.serial, to_timestamp(event.occurred_at), event.mode
+        FROM authorized CROSS JOIN jsonb_to_recordset($10::jsonb) AS event(occurred_at double precision, mode text)
+        ON CONFLICT (serial, occurred_at, mode) DO NOTHING
       ), queue_alerts AS (
         INSERT INTO trackblock_owner_alerts (serial, chase_revision, chase_started_at, channel, available_at)
         SELECT serial, revision, chase_started_at, delivery.channel, chase_started_at + delivery.delay
@@ -122,10 +135,10 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
         ON CONFLICT (serial, chase_revision, channel) DO NOTHING
       )
       SELECT ${settingsFields} FROM authorized`,
-    [serial, tokenHash, applied_revision, mode, fix?.fixed_at ?? null, fix?.latitude ?? null, fix?.longitude ?? null, fix?.accuracy_m ?? null, startChase]);
+    [serial, tokenHash, applied_revision, mode, fix?.fixed_at ?? null, fix?.latitude ?? null, fix?.longitude ?? null, fix?.accuracy_m ?? null, startChase, JSON.stringify(schedule_events)]);
     const device = result.rows[0];
     if (!device) return res.status(401).json({ error: "Invalid device credentials." });
-    res.json(deviceSettings(device));
+    res.json({ ...deviceSettings(device), schedule_events_saved: true });
   }));
 
   router.use("/owner", route(async (req, res, next) => {
@@ -141,6 +154,9 @@ export function ownerRoutes(db, authenticate = verifyOwner) {
       SELECT ${deviceFields},
         (SELECT c.id FROM trackblock_owner_chases c WHERE c.serial = d.serial AND c.started_at = d.chase_started_at
           AND d.chase AND c.ended_at IS NULL) AS active_chase_id,
+        COALESCE((SELECT json_agg(h ORDER BY h.occurred_at DESC) FROM
+          (SELECT occurred_at, received_at, mode FROM trackblock_owner_schedule_events e
+           WHERE e.serial = d.serial ORDER BY occurred_at DESC LIMIT 12) h), '[]') AS schedule_events,
         COALESCE((SELECT json_agg(f ORDER BY f.fixed_at) FROM
           (SELECT fixed_at, latitude, longitude, accuracy_m
            FROM trackblock_owner_fixes WHERE serial = d.serial ORDER BY fixed_at DESC LIMIT 150) f), '[]'::json) AS fixes
